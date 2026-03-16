@@ -38,15 +38,17 @@ pub enum SignerConfig {
 /// Supports both local private key signing and remote GCP KMS signing.
 /// For GCP KMS, the signer is lazily initialized and cached.
 #[derive(Clone, Debug)]
-#[allow(private_interfaces)]
-pub enum OperatorSigner {
-    /// Local private key signer.
+enum OperatorSignerInner {
     Local(PrivateKeySigner),
-    /// GCP KMS signer (lazily initialized, shared across clones via Arc).
     GcpKms {
         resource_name: String,
         cached_signer: Arc<OnceCell<GcpKmsSigner>>,
     },
+}
+
+#[derive(Clone, Debug)]
+pub struct OperatorSigner {
+    inner: OperatorSignerInner,
 }
 
 impl OperatorSigner {
@@ -56,17 +58,23 @@ impl OperatorSigner {
     /// For GCP KMS, the signer is lazily initialized on first use.
     pub fn from_config(config: SignerConfig) -> Self {
         match config {
-            SignerConfig::Local(key) => Self::Local(PrivateKeySigner::new(key)),
-            SignerConfig::GcpKms { resource_name } => Self::GcpKms {
-                resource_name,
-                cached_signer: Arc::new(OnceCell::new()),
+            SignerConfig::Local(key) => Self {
+                inner: OperatorSignerInner::Local(PrivateKeySigner::new(key)),
+            },
+            SignerConfig::GcpKms { resource_name } => Self {
+                inner: OperatorSignerInner::GcpKms {
+                    resource_name,
+                    cached_signer: Arc::new(OnceCell::new()),
+                },
             },
         }
     }
 
     /// Creates an [`OperatorSigner`] from a [`K256PrivateKey`].
     pub fn from_private_key(key: K256PrivateKey) -> Self {
-        Self::Local(PrivateKeySigner::new(key))
+        Self {
+            inner: OperatorSignerInner::Local(PrivateKeySigner::new(key)),
+        }
     }
 
     /// Returns the Ethereum address for this signer.
@@ -75,9 +83,9 @@ impl OperatorSigner {
     /// call is made on first invocation to fetch the public key; subsequent calls
     /// return the cached address.
     pub async fn address(&self) -> Result<Address, SignerError> {
-        match self {
-            Self::Local(signer) => Ok(signer.address()),
-            Self::GcpKms { .. } => {
+        match &self.inner {
+            OperatorSignerInner::Local(signer) => Ok(signer.address()),
+            OperatorSignerInner::GcpKms { .. } => {
                 let gcp = self.get_gcp_signer().await?;
                 Ok(gcp.address())
             }
@@ -85,15 +93,15 @@ impl OperatorSigner {
     }
 
     async fn get_gcp_signer(&self) -> Result<&GcpKmsSigner, SignerError> {
-        match self {
-            Self::GcpKms {
+        match &self.inner {
+            OperatorSignerInner::GcpKms {
                 resource_name,
                 cached_signer,
             } => cached_signer
                 .get_or_try_init(|| async { GcpKmsSigner::new(resource_name.clone()).await })
                 .await
                 .map_err(|e| SignerError::SigningFailed(e.to_string())),
-            Self::Local(_) => Err(SignerError::SigningFailed(
+            OperatorSignerInner::Local(_) => Err(SignerError::SigningFailed(
                 "get_gcp_signer called on Local variant".to_string(),
             )),
         }
@@ -111,9 +119,9 @@ impl EthereumSigner for OperatorSigner {
         domain: &Eip712Domain,
         typed_struct: &S,
     ) -> Result<PackedEthSignature, SignerError> {
-        match self {
-            Self::Local(signer) => signer.sign_typed_data(domain, typed_struct),
-            Self::GcpKms { .. } => {
+        match &self.inner {
+            OperatorSignerInner::Local(signer) => signer.sign_typed_data(domain, typed_struct),
+            OperatorSignerInner::GcpKms { .. } => {
                 let gcp = self.get_gcp_signer().await?;
                 let signed_bytes = H256::from(
                     PackedEthSignature::typed_data_to_signed_bytes(domain, typed_struct).0,
@@ -129,9 +137,9 @@ impl EthereumSigner for OperatorSigner {
         &self,
         raw_tx: TransactionParameters,
     ) -> Result<Vec<u8>, SignerError> {
-        match self {
-            Self::Local(signer) => Ok(signer.sign_transaction(raw_tx)),
-            Self::GcpKms { .. } => {
+        match &self.inner {
+            OperatorSignerInner::Local(signer) => Ok(signer.sign_transaction(raw_tx)),
+            OperatorSignerInner::GcpKms { .. } => {
                 let gcp = self.get_gcp_signer().await?;
 
                 let gas_price = raw_tx.max_fee_per_gas;
